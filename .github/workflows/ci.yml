@@ -45,7 +45,6 @@ jobs:
             echo "Expected a valid Docker tag matching Cargo version v$version." >&2
             exit 1
           fi
-      - run: cargo fmt --check
       - name: Cache crates.io downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -54,7 +53,8 @@ jobs:
             ~/.cargo/registry/index/index.crates.io-*
           key: cargo-crates-io-v1-${{ runner.os }}-${{ runner.arch }}-smuggler-${{ hashFiles('bootleg-smuggler/Cargo.lock') }}
           restore-keys: cargo-crates-io-v1-${{ runner.os }}-${{ runner.arch }}-smuggler-
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check Rust formatting and Clippy
+        run: sh scripts/check-rust.sh
       - name: Unit and real Linux process tests (including orphan reaping)
         run: cargo test --locked --all-targets
       - name: Container build and Linux PID 1 TERM/KILL checks

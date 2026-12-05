@@ -76,13 +76,23 @@ BOOTLEG_API_URL=http://localhost:3000 BOOTLEG_ALLOW_INSECURE=true \
 
 ```sh
 cargo test --locked
-cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
 # Build context is parent directory; only explicitly listed source paths are copied.
 docker build --target test -f Dockerfile -t smuggler-tests ..
 docker build -f Dockerfile -t smuggler-demo ..
 bash tests/docker-smoke.sh
 ```
+
+With [prek](https://prek.j178.dev/) and the pinned sibling checkout from [Build from source](#build-from-source), run this once per clone to check formatting and Clippy before each commit:
+
+```sh
+rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+prek install
+prek run --all-files
+```
+
+The hook uses the same checks as CI, without running tests or building Docker images.
 
 Policies are tested directly, with explicit IDs/times/env maps and no API or WebSocket mocks. Process tests run real executable children/signals; Linux additionally checks orphan reaping. Shared fixtures test serialization, not pretend servers. Docker smoke checks run smuggler as PID 1 with `--network none`, including disabled mode, TERM and KILL.
 

@@ -1,0 +1,11 @@
+default_install_hook_types: [pre-commit]
+default_stages: [pre-commit]
+repos:
+  - repo: local
+    hooks:
+      - id: rust-checks
+        name: Rust formatting and Clippy
+        entry: sh scripts/check-rust.sh
+        language: system
+        pass_filenames: false
+        always_run: true
