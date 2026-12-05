@@ -1,6 +1,6 @@
 # Smuggler: container registration agent
 
-Smuggler is an outbound-only entrypoint supervisor that registers containers with Bootleg and reports connectivity. It does not sync files or report application readiness. Linux is the deployment target; macOS also supports local builds and process tests.
+Smuggler is an outbound-only entrypoint supervisor that registers containers with Bootleg and reports connectivity. It can optionally apply experimental file sync in development; it does not report application readiness. Linux is the deployment target; macOS also supports local builds and process tests.
 
 ## Build from source
 
@@ -45,6 +45,14 @@ BOOTLEG_API_URL=https://bootleg.example.com \
 Enabled mode launches the child before starting network participation. The child has its own process group. TERM/INT/QUIT are forwarded, with SIGKILL escalation after 10 seconds; HUP is forwarded without scheduling termination. Linux uses subreaper adoption plus nonblocking waitpid to reap orphaned descendants. Normal child exits preserve the code; signal exits return 128 + signal. Remaining processes in the child's group are terminated when the main child exits. Applications that deliberately escape the process group are outside group-signalling guarantees. As with any supervisor, uninterruptible kernel tasks cannot be made to exit on a userspace deadline.
 
 Connection failures never stop the child. Permanent authentication/configuration/protocol rejection disables participation until process restart. One ContainerId survives all reconnects; each accepted connection uses the server's new SmugglerSessionId. The client has bounded frames/write buffers/timeouts, one outstanding heartbeat, capped full-jitter retries, and no remote command handler. Announcements are plain stderr diagnostics with a bounded 128-ID FIFO deduplication cache.
+
+## Experimental development file sync
+
+Set **both** `BOOTLEG_SYNC_ENABLED=true` and `BOOTLEG_SYNC_ROOT=/absolute/mountpoint` on a participating Smuggler. Sync is off by default and requires Linux with `openat2`, `/proc`, and a writable **dedicated tmpfs mounted at the root itself** (not a subdirectory or a bind-mounted subtree). An unsupported root leaves Smuggler in presence-only mode. The mount boundary prevents a directory held open during apply from being renamed outside the sync filesystem. For Docker, add `--tmpfs /bootleg-work` and point `BOOTLEG_SYNC_ROOT` at `/bootleg-work`; populate the workspace and create its parent directories before sending syncs. Tmpfs contents are ephemeral.
+
+Use a trusted development container: don't share or alias this mount elsewhere, and give Smuggler exclusive write access to the deployed files and their directories during sync. The app can read them, ideally under the same UID, but must not concurrently edit, move, or replace them. Hash checking and replacing an existing name are not one atomic filesystem operation. Symlinks, hard-linked source files, nested mounts, and non-regular files are not followed or supported. Writes replace individual files with owner-only regular files; file modes and ownership are not preserved. There is no multi-file rollback or restart: a failure after the first write is reported as `unknown`.
+
+Only sockets that negotiate `bootleg-sync-v1` can accept sync. An older server that does not select the protocol can still register the agent for presence. Use TLS and a single-replica web relay with an eligible development project. See `bootleg sync --help` for client usage.
 
 ## Local registration testing
 

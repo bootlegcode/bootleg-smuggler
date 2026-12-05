@@ -1,22 +1,31 @@
-//! Outbound protocol adapter. One socket, one outstanding heartbeat, no command handler.
+//! Outbound protocol adapter. One heartbeat and at most one opt-in sync job.
 #[cfg(test)]
 #[path = "network_tests.rs"]
 mod tests;
 use crate::{
     config::Configuration,
     lifecycle::{NoticeMemory, Participation, Phase, diagnostic_text},
+    sync_apply::Root,
 };
 use bootleg_core::{
     api::{ApiError, ErrorResponse},
     protocol::*,
+    sync::{ApplyStatus, Dispatch, Reply, SUBPROTOCOL},
     *,
 };
 use futures_util::{SinkExt, StreamExt};
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::{
     net::TcpStream,
     sync::watch,
-    time::{sleep, timeout},
+    task::JoinHandle,
+    time::{Instant as Timer, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
@@ -28,6 +37,35 @@ enum Failure {
     Transport,
     Server(ApiError),
     Stop,
+    Legacy,
+}
+enum Incoming {
+    Base(ServerFrame),
+    Sync(Dispatch),
+}
+struct ApplyJob {
+    id: String,
+    stop: Arc<AtomicBool>,
+    task: JoinHandle<ApplyStatus>,
+    deadline: Timer,
+}
+impl Drop for ApplyJob {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+#[derive(Default)]
+struct SyncSession {
+    root: Option<Arc<Root>>,
+    job: Option<ApplyJob>,
+}
+impl SyncSession {
+    async fn drain(&mut self) {
+        if let Some(mut job) = self.job.take() {
+            job.stop.store(true, Ordering::Release);
+            let _ = (&mut job.task).await;
+        }
+    }
 }
 fn report(error: &ApiError) {
     eprintln!(
@@ -63,6 +101,9 @@ fn registration(c: &Configuration) -> AgentFrame {
 }
 async fn send(socket: &mut Socket, frame: AgentFrame) -> Result<(), Failure> {
     let text = encode_agent_frame(&frame).map_err(|_| Failure::Transport)?;
+    send_text(socket, text).await
+}
+async fn send_text(socket: &mut Socket, text: String) -> Result<(), Failure> {
     timeout(
         Duration::from_secs(2),
         socket.send(Message::Text(text.into())),
@@ -71,17 +112,24 @@ async fn send(socket: &mut Socket, frame: AgentFrame) -> Result<(), Failure> {
     .map_err(|_| Failure::Transport)?
     .map_err(|_| Failure::Transport)
 }
-async fn receive(socket: &mut Socket) -> Result<ServerFrame, Failure> {
+async fn receive(socket: &mut Socket, sync: bool) -> Result<Incoming, Failure> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(text))) => {
-                return match decode_server_frame(&text).map_err(|_| Failure::Transport)? {
-                    ServerFrame::Error { error } => Err(Failure::Server(error)),
-                    other => Ok(other),
+                return match decode_server_frame(&text) {
+                    Ok(ServerFrame::Error { error }) => Err(Failure::Server(error)),
+                    Ok(other) => Ok(Incoming::Base(other)),
+                    Err(_) if sync => serde_json::from_str(&text)
+                        .map(Incoming::Sync)
+                        .map_err(|_| Failure::Transport),
+                    Err(_) => Err(Failure::Transport),
                 };
             }
             Some(Ok(Message::Ping(_))) => {
-                socket.flush().await.map_err(|_| Failure::Transport)?;
+                timeout(Duration::from_secs(2), socket.flush())
+                    .await
+                    .map_err(|_| Failure::Transport)?
+                    .map_err(|_| Failure::Transport)?;
             }
             Some(Ok(Message::Pong(_))) => {}
             _ => return Err(Failure::Transport),
@@ -93,6 +141,7 @@ async fn session(
     c: &Configuration,
     policy: &mut Participation,
     notices: &mut NoticeMemory,
+    sync: &mut SyncSession,
 ) -> Result<(), Failure> {
     let epoch = Instant::now();
     policy
@@ -101,21 +150,21 @@ async fn session(
     send(socket, registration(c)).await?;
     let registered = timeout(
         Duration::from_secs(5).saturating_sub(epoch.elapsed()),
-        receive(socket),
+        receive(socket, false),
     )
     .await
     .map_err(|_| Failure::Transport)??;
-    match registered {
-        ServerFrame::Registered {
+    let session_id = match registered {
+        Incoming::Base(ServerFrame::Registered {
             smuggler_session_id,
             heartbeat_interval_seconds,
             lease_timeout_seconds,
             notices: received,
             ..
-        } => {
+        }) => {
             policy
                 .registered(
-                    smuggler_session_id,
+                    smuggler_session_id.clone(),
                     epoch.elapsed(),
                     heartbeat_interval_seconds,
                     lease_timeout_seconds,
@@ -130,45 +179,83 @@ async fn session(
                     );
                 }
             }
+            smuggler_session_id
         }
         _ => return Err(Failure::Transport),
-    }
+    };
+    let interval = Duration::from_secs(15);
+    let mut heartbeat = Timer::now() + interval;
+    let mut awaiting_ack = false;
     loop {
-        // Listen while idle too: revocation/close must not wait for the next heartbeat.
-        tokio::select! {
-            _ = sleep(Duration::from_secs(15)) => {},
-            incoming = receive(socket) => { incoming?; return Err(Failure::Transport); },
-        }
-        let id = policy
-            .heartbeat(epoch.elapsed())
-            .map_err(|_| Failure::Transport)?;
-        let sent_at = Instant::now();
-        send(
-            socket,
-            AgentFrame::Heartbeat {
-                smuggler_session_id: id,
-                application_state: ApplicationState::Running,
-            },
-        )
-        .await?;
-        match timeout(
-            Duration::from_secs(15).saturating_sub(sent_at.elapsed()),
-            receive(socket),
-        )
-        .await
-        .map_err(|_| Failure::Transport)??
-        {
-            ServerFrame::HeartbeatAck {
-                smuggler_session_id,
-                ..
-            } => policy
-                .acknowledged(&smuggler_session_id, epoch.elapsed())
-                .map_err(|_| Failure::Transport)?,
-            _ => return Err(Failure::Transport),
+        let deadline = sync.job.as_ref().map(|job| job.deadline);
+        let negotiated = sync.root.is_some();
+        let result = tokio::select! {
+            biased;
+            _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
+                let job = sync.job.as_ref().unwrap();
+                job.stop.store(true, Ordering::Release);
+                send_result(socket, &job.id, &session_id, ApplyStatus::Unknown).await?;
+                return Err(Failure::Transport);
+            }
+            _ = sleep_until(heartbeat) => {
+                if awaiting_ack { return Err(Failure::Transport); }
+                let id = policy.heartbeat(epoch.elapsed()).map_err(|_| Failure::Transport)?;
+                heartbeat = Timer::now() + interval;
+                awaiting_ack = true;
+                send(socket, AgentFrame::Heartbeat { smuggler_session_id: id, application_state: ApplicationState::Running }).await?;
+                continue;
+            }
+            status = async { (&mut sync.job.as_mut().unwrap().task).await }, if deadline.is_some() => {
+                Some(status.unwrap_or(ApplyStatus::Unknown))
+            }
+            incoming = receive(socket, negotiated) => {
+                match incoming? {
+                    Incoming::Base(ServerFrame::HeartbeatAck { smuggler_session_id, .. }) if awaiting_ack => {
+                        policy.acknowledged(&smuggler_session_id, epoch.elapsed()).map_err(|_| Failure::Transport)?;
+                        awaiting_ack = false;
+                        heartbeat = Timer::now() + interval;
+                    }
+                    Incoming::Sync(Dispatch::Sync { sync_id, smuggler_session_id, changes })
+                        if smuggler_session_id == session_id && sync.job.is_none() && !sync_id.is_empty() => {
+                            let root = sync.root.as_ref().ok_or(Failure::Transport)?.clone();
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let worker_stop = stop.clone();
+                            sync.job = Some(ApplyJob {
+                                id: sync_id,
+                                stop,
+                                task: tokio::task::spawn_blocking(move || root.apply(&changes, &worker_stop)),
+                                deadline: Timer::now() + Duration::from_secs(15),
+                            });
+                        }
+                    _ => return Err(Failure::Transport),
+                }
+                None
+            }
+        };
+        if let Some(status) = result {
+            let job = sync.job.take().unwrap();
+            send_result(socket, &job.id, &session_id, status).await?;
         }
     }
 }
-async fn connect(c: &Configuration) -> Result<Socket, Failure> {
+async fn send_result(
+    socket: &mut Socket,
+    id: &str,
+    session: &SmugglerSessionId,
+    status: ApplyStatus,
+) -> Result<(), Failure> {
+    let text = serde_json::to_string(&Reply::SyncResult {
+        sync_id: id,
+        smuggler_session_id: session,
+        status,
+    })
+    .map_err(|_| Failure::Transport)?;
+    if text.len() > MAX_FRAME_BYTES {
+        return Err(Failure::Transport);
+    }
+    send_text(socket, text).await
+}
+async fn connect(c: &Configuration, offer_sync: bool) -> Result<Socket, Failure> {
     let mut request = c
         .endpoint
         .as_str()
@@ -180,6 +267,9 @@ async fn connect(c: &Configuration) -> Result<Socket, Failure> {
         .map_err(|_| Failure::Transport)?;
     authorization.set_sensitive(true);
     headers.insert("Authorization", authorization);
+    if offer_sync {
+        headers.insert("Sec-WebSocket-Protocol", SUBPROTOCOL.parse().unwrap());
+    }
     for (key, value) in [
         ("Bootleg-Client", "smuggler"),
         ("Bootleg-Client-Version", env!("CARGO_PKG_VERSION")),
@@ -201,7 +291,18 @@ async fn connect(c: &Configuration) -> Result<Socket, Failure> {
     )
     .await
     {
-        Ok(Ok((socket, _))) => Ok(socket),
+        Ok(Ok((socket, response))) => {
+            let selected = response.headers().get("Sec-WebSocket-Protocol");
+            if offer_sync && selected.and_then(|v| v.to_str().ok()) != Some(SUBPROTOCOL) {
+                return Err(Failure::Transport);
+            }
+            Ok(socket)
+        }
+        Ok(Err(tungstenite::Error::Protocol(
+            tungstenite::error::ProtocolError::SecWebSocketSubProtocolError(
+                tungstenite::error::SubProtocolError::NoSubProtocol,
+            ),
+        ))) if offer_sync => Err(Failure::Legacy),
         Ok(Err(tungstenite::Error::Http(response))) => {
             if let Some(body) = response
                 .body()
@@ -224,24 +325,41 @@ async fn connect(c: &Configuration) -> Result<Socket, Failure> {
 pub async fn run(c: Configuration, mut shutdown: watch::Receiver<bool>) {
     let mut policy = Participation::new(c.container.clone());
     let mut notices = NoticeMemory::default();
+    let root = c.sync_root.as_deref().and_then(|path| match Root::open(path) {
+        Ok(root) => Some(Arc::new(root)),
+        Err(_) => {
+            eprintln!("smuggler: sync disabled: root must be a writable, dedicated Linux tmpfs mount with openat2 support");
+            None
+        }
+    });
     loop {
         if *shutdown.borrow() {
             return;
         }
         let connection = tokio::select! {
             _ = shutdown.changed() => return,
-            result = connect(&c) => result,
+            result = async {
+                match connect(&c, root.is_some()).await {
+                    Err(Failure::Legacy) => (connect(&c, false).await, None),
+                    result => (result, root.clone()),
+                }
+            } => result,
         };
         let outcome = match connection {
-            Ok(mut socket) => {
+            (Ok(mut socket), root) => {
+                let mut sync = SyncSession { root, job: None };
                 let result = tokio::select! {
                     _ = shutdown.changed() => Err(Failure::Stop),
-                    result = session(&mut socket, &c, &mut policy, &mut notices) => result,
+                    result = session(&mut socket, &c, &mut policy, &mut notices, &mut sync) => result,
                 };
+                if let Some(job) = &sync.job {
+                    job.stop.store(true, Ordering::Release);
+                }
                 let _ = timeout(Duration::from_millis(200), socket.close(None)).await;
+                sync.drain().await;
                 result
             }
-            Err(error) => Err(error),
+            (Err(error), _) => Err(error),
         };
         let mut minimum = 0;
         match outcome {

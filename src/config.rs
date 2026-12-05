@@ -36,6 +36,7 @@ pub struct Configuration {
     pub name: DisplayName,
     pub baseline: BuildBaseline,
     pub runtime: RuntimeClaims,
+    pub sync_root: Option<std::path::PathBuf>,
 }
 // Errors identify settings, never their potentially secret values.
 pub type ConfigError = &'static str;
@@ -109,12 +110,25 @@ pub fn resolve(
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().map_err(|_| "BOOTLEG_BUILD_COMMIT"))
         .transpose()?;
+    let sync_root = if boolean(env, "BOOTLEG_SYNC_ENABLED")? == Some(true) {
+        let path = env
+            .get("BOOTLEG_SYNC_ROOT")
+            .filter(|s| !s.is_empty())
+            .ok_or("BOOTLEG_SYNC_ROOT is required when sync is enabled")?;
+        if !std::path::Path::new(path).is_absolute() {
+            return Err("BOOTLEG_SYNC_ROOT must be absolute");
+        }
+        Some(path.into())
+    } else {
+        None
+    };
     Ok(Startup::Participate(Box::new(Configuration {
         endpoint,
         project,
         credential: SecretString::new(credential.clone()),
         container,
         name,
+        sync_root,
         baseline: BuildBaseline {
             commit,
             dirty: boolean(env, "BOOTLEG_BUILD_DIRTY")?,

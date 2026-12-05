@@ -72,13 +72,19 @@ async fn real_web_reconnect_identity_duplicate_label_and_heartbeat() {
     let c = configuration();
     let mut policy = Participation::new(c.container.clone());
     let mut notices = NoticeMemory::default();
-    let mut socket = connect(&c)
+    let mut socket = connect(&c, false)
         .await
         .unwrap_or_else(|_| panic!("real server connection failed"));
     assert!(
         timeout(
             Duration::from_secs(17),
-            session(&mut socket, &c, &mut policy, &mut notices)
+            session(
+                &mut socket,
+                &c,
+                &mut policy,
+                &mut notices,
+                &mut SyncSession::default()
+            )
         )
         .await
         .is_err(),
@@ -95,13 +101,19 @@ async fn real_web_reconnect_identity_duplicate_label_and_heartbeat() {
     let first = first.clone();
     socket.close(None).await.unwrap();
     policy.disconnected();
-    let mut replacement = connect(&c)
+    let mut replacement = connect(&c, false)
         .await
         .unwrap_or_else(|_| panic!("reconnect failed"));
     assert!(
         timeout(
             Duration::from_secs(1),
-            session(&mut replacement, &c, &mut policy, &mut notices)
+            session(
+                &mut replacement,
+                &c,
+                &mut policy,
+                &mut notices,
+                &mut SyncSession::default()
+            )
         )
         .await
         .is_err()
@@ -118,13 +130,19 @@ async fn real_web_reconnect_identity_duplicate_label_and_heartbeat() {
     let mut c2 = c;
     c2.container = ContainerId::new();
     let mut p2 = Participation::new(c2.container.clone());
-    let mut duplicate = connect(&c2)
+    let mut duplicate = connect(&c2, false)
         .await
         .unwrap_or_else(|_| panic!("duplicate label connection failed"));
     assert!(
         timeout(
             Duration::from_secs(1),
-            session(&mut duplicate, &c2, &mut p2, &mut notices)
+            session(
+                &mut duplicate,
+                &c2,
+                &mut p2,
+                &mut notices,
+                &mut SyncSession::default()
+            )
         )
         .await
         .is_err()
@@ -139,13 +157,13 @@ async fn real_web_reconnect_identity_duplicate_label_and_heartbeat() {
 async fn real_web_invalid_credential_disables_participation() {
     let mut c = configuration();
     c.credential = SecretString::new("project_invalid-integration-test".into());
-    let error = match connect(&c).await {
+    let error = match connect(&c, false).await {
         Err(error) => error,
         Ok(mut socket) => {
             send(&mut socket, registration(&c))
                 .await
                 .unwrap_or_else(|_| panic!("registration send failed"));
-            match timeout(Duration::from_secs(5), receive(&mut socket)).await {
+            match timeout(Duration::from_secs(5), receive(&mut socket, false)).await {
                 Ok(Err(error)) => error,
                 _ => panic!("invalid credential was not rejected"),
             }
