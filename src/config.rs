@@ -111,13 +111,11 @@ pub fn resolve(
         .map(|s| s.parse().map_err(|_| "BOOTLEG_BUILD_COMMIT"))
         .transpose()?;
     let sync_root = if boolean(env, "BOOTLEG_SYNC_ENABLED")? == Some(true) {
-        let path = env
-            .get("BOOTLEG_SYNC_ROOT")
-            .filter(|s| !s.is_empty())
-            .ok_or("BOOTLEG_SYNC_ROOT is required when sync is enabled")?;
-        if !std::path::Path::new(path).is_absolute() {
-            return Err("BOOTLEG_SYNC_ROOT must be absolute");
-        }
+        let path = match env.get("BOOTLEG_SYNC_ROOT") {
+            Some(path) if std::path::Path::new(path).is_absolute() => path.as_str(),
+            Some(_) => return Err("BOOTLEG_SYNC_ROOT must be absolute"),
+            None => ".",
+        };
         Some(path.into())
     } else {
         None
