@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "bootleg-smuggler"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bootleg-core",
  "futures-util",
