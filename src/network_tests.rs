@@ -18,6 +18,13 @@ fn configuration() -> Configuration {
     *c
 }
 #[test]
+fn rustls_can_build_a_client_config_without_panicking() {
+    let _ = rustls::ClientConfig::builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+}
+
+#[test]
 fn registration_projection_keeps_credentials_out_of_metadata() {
     let env = [
         ("BOOTLEG_API_URL", "https://example.com"),
