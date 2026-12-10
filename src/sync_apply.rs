@@ -10,7 +10,7 @@ impl Root {
     pub fn open(_: &Path) -> std::io::Result<Self> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
-    pub fn apply(&self, _: &[Change], _: &AtomicBool) -> ApplyStatus {
+    pub fn apply(&self, _: &[Change], _: bool, _: &AtomicBool) -> ApplyStatus {
         ApplyStatus::Rejected
     }
 }
@@ -28,10 +28,11 @@ mod linux {
     };
     use sha2::{Digest, Sha256};
     use std::{
+        collections::BTreeMap,
         fs::File,
         io::{Read, Write},
         os::fd::{AsRawFd, OwnedFd},
-        sync::atomic::Ordering,
+        sync::{Mutex, atomic::Ordering},
     };
 
     const CONFINED: ResolveFlags = ResolveFlags::BENEATH
@@ -39,7 +40,22 @@ mod linux {
         .union(ResolveFlags::NO_XDEV);
     const DIRECTORY: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
     const NEW_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
-    pub(crate) struct Root(OwnedFd);
+    // Keep originals only for currently overlaid paths, never send them to the relay.
+    const MAX_ORIGINAL_BYTES: usize = 1024 * 1024;
+    #[derive(Clone)]
+    struct OverlayFile {
+        original: Option<String>,
+        current: Option<String>,
+    }
+    type Overlay = BTreeMap<String, OverlayFile>;
+    pub(crate) struct Root(OwnedFd, Mutex<Option<Overlay>>);
+
+    fn digest(text: &str) -> String {
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    }
+    fn original_hash(file: &OverlayFile) -> Option<String> {
+        file.original.as_deref().map(digest)
+    }
 
     fn fd_path(fd: &OwnedFd) -> String {
         format!("/proc/self/fd/{}", fd.as_raw_fd())
@@ -88,10 +104,140 @@ mod linux {
                 return Err(std::io::ErrorKind::Unsupported.into());
             }
             temp(&fd)?; // fail closed if read-only, unwritable, or openat2 is blocked
-            Ok(Self(fd))
+            Ok(Self(fd, Mutex::new(Some(Overlay::new()))))
         }
 
-        pub fn apply(&self, changes: &[Change], stop: &AtomicBool) -> ApplyStatus {
+        pub fn apply(&self, changes: &[Change], overlay: bool, stop: &AtomicBool) -> ApplyStatus {
+            let Ok(mut state) = self.1.lock() else {
+                return ApplyStatus::Rejected;
+            };
+            if !overlay {
+                if state.as_ref().is_some_and(|files| !files.is_empty()) {
+                    return ApplyStatus::Rejected;
+                }
+                let status = self.apply_changes(changes, stop);
+                if !matches!(status, ApplyStatus::Rejected) {
+                    *state = None;
+                }
+                return status;
+            }
+            let Some(previous) = state.as_ref() else {
+                return ApplyStatus::Rejected;
+            };
+            let Ok((next, actions)) = self.overlay_plan(previous, changes, stop) else {
+                return ApplyStatus::Rejected;
+            };
+            let status = if actions.is_empty() {
+                ApplyStatus::Applied
+            } else {
+                self.apply_changes(&actions, stop)
+            };
+            match status {
+                ApplyStatus::Applied => *state = Some(next),
+                ApplyStatus::Unknown => *state = None,
+                ApplyStatus::Rejected => {}
+            }
+            status
+        }
+
+        fn overlay_plan(
+            &self,
+            previous: &Overlay,
+            changes: &[Change],
+            stop: &AtomicBool,
+        ) -> rustix::io::Result<(Overlay, Vec<Change>)> {
+            if !changes.is_empty() && !valid_changes(changes) {
+                return Err(Errno::INVAL);
+            }
+            let mut budget = MAX_ORIGINAL_BYTES;
+            let mut next = Overlay::new();
+            let mut actions = Vec::new();
+            for change in changes {
+                let path = change.path();
+                let (original, current) = if let Some(file) = previous.get(path) {
+                    if original_hash(file).as_deref() != change.expected() {
+                        return Err(Errno::STALE);
+                    }
+                    if let Some(text) = &file.original {
+                        budget = budget.checked_sub(text.len()).ok_or(Errno::FBIG)?;
+                    }
+                    (file.original.clone(), file.current.clone())
+                } else {
+                    let original =
+                        self.inspect(path, change.expected(), stop, Some(&mut budget))?;
+                    (original, change.expected().map(str::to_owned))
+                };
+                let desired = match change {
+                    Change::Put { text, .. } => Some(text.as_str()),
+                    Change::Delete { .. } => None,
+                };
+                let hash = desired.map(digest);
+                self.transition(path, current, desired, hash.as_deref(), stop, &mut actions)?;
+                next.insert(
+                    path.to_owned(),
+                    OverlayFile {
+                        original,
+                        current: hash,
+                    },
+                );
+            }
+            for (path, file) in previous
+                .iter()
+                .filter(|(path, _)| !next.contains_key(*path))
+            {
+                self.transition(
+                    path,
+                    file.current.clone(),
+                    file.original.as_deref(),
+                    original_hash(file).as_deref(),
+                    stop,
+                    &mut actions,
+                )?;
+            }
+            check_stop(stop)?;
+            Ok((next, actions))
+        }
+
+        fn transition(
+            &self,
+            path: &str,
+            current: Option<String>,
+            desired: Option<&str>,
+            hash: Option<&str>,
+            stop: &AtomicBool,
+            actions: &mut Vec<Change>,
+        ) -> rustix::io::Result<()> {
+            if current.as_deref() == hash {
+                self.inspect(path, hash, stop, None)?;
+            } else if let Some(text) = desired {
+                actions.push(Change::Put {
+                    path: path.to_owned(),
+                    expected_sha256: current,
+                    text: text.to_owned(),
+                });
+            } else {
+                actions.push(Change::Delete {
+                    path: path.to_owned(),
+                    expected_sha256: current.ok_or(Errno::INVAL)?,
+                });
+            }
+            Ok(())
+        }
+
+        fn inspect(
+            &self,
+            path: &str,
+            expected: Option<&str>,
+            stop: &AtomicBool,
+            budget: Option<&mut usize>,
+        ) -> rustix::io::Result<Option<String>> {
+            check_stop(stop)?;
+            let (dir, name) = path.rsplit_once('/').unwrap_or((".", path));
+            let parent = fs::openat2(&self.0, dir, DIRECTORY, Mode::empty(), CONFINED)?;
+            inspect(&parent, name, expected, stop, budget)
+        }
+
+        fn apply_changes(&self, changes: &[Change], stop: &AtomicBool) -> ApplyStatus {
             if !valid_changes(changes) {
                 return ApplyStatus::Rejected;
             }
@@ -202,6 +348,15 @@ mod linux {
         expected: Option<&str>,
         stop: &AtomicBool,
     ) -> rustix::io::Result<()> {
+        inspect(parent, name, expected, stop, None).map(|_| ())
+    }
+    fn inspect(
+        parent: &OwnedFd,
+        name: &str,
+        expected: Option<&str>,
+        stop: &AtomicBool,
+        mut budget: Option<&mut usize>,
+    ) -> rustix::io::Result<Option<String>> {
         let target = fs::openat2(
             parent,
             name,
@@ -211,7 +366,7 @@ mod linux {
         );
         let Some(expected) = expected else {
             return if matches!(target, Err(Errno::NOENT)) {
-                Ok(())
+                Ok(None)
             } else {
                 Err(Errno::EXIST)
             };
@@ -229,6 +384,7 @@ mod linux {
             Mode::empty(),
         )?);
         let mut hash = Sha256::new();
+        let mut contents = budget.as_ref().map(|_| Vec::new());
         let mut block = [0; 16 * 1024];
         loop {
             check_stop(stop)?;
@@ -237,6 +393,13 @@ mod linux {
                 break;
             }
             hash.update(&block[..count]);
+            if let Some(remaining) = budget.as_deref_mut() {
+                *remaining = remaining.checked_sub(count).ok_or(Errno::FBIG)?;
+                contents
+                    .as_mut()
+                    .unwrap()
+                    .extend_from_slice(&block[..count]);
+            }
         }
         if format!("{:x}", hash.finalize()) != expected
             || !unchanged(
@@ -246,6 +409,8 @@ mod linux {
         {
             return Err(Errno::STALE);
         }
-        Ok(())
+        contents
+            .map(|bytes| String::from_utf8(bytes).map_err(|_| Errno::INVAL))
+            .transpose()
     }
 }

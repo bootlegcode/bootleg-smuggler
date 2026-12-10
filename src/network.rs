@@ -10,7 +10,7 @@ use crate::{
 use bootleg_core::{
     api::{ApiError, ErrorResponse},
     protocol::*,
-    sync::{ApplyStatus, Dispatch, Reply, SUBPROTOCOL},
+    sync::{ApplyStatus, Dispatch, OVERLAY_SUBPROTOCOL, Reply, SUBPROTOCOL},
     *,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -56,6 +56,7 @@ impl Drop for ApplyJob {
 }
 #[derive(Default)]
 struct SyncSession {
+    overlay: bool,
     root: Option<Arc<Root>>,
     job: Option<ApplyJob>,
 }
@@ -215,15 +216,21 @@ async fn session(
                         awaiting_ack = false;
                         heartbeat = Timer::now() + interval;
                     }
-                    Incoming::Sync(Dispatch::Sync { sync_id, smuggler_session_id, changes })
+                    Incoming::Sync(Dispatch::Sync { sync_id, smuggler_session_id, build_commit, changes })
                         if smuggler_session_id == session_id && sync.job.is_none() && !sync_id.is_empty() => {
+                            let overlay = build_commit.is_some();
+                            if overlay && (!sync.overlay || c.baseline.dirty != Some(false)
+                                || build_commit != c.baseline.commit) {
+                                send_result(socket, &sync_id, &session_id, ApplyStatus::Rejected).await?;
+                                continue;
+                            }
                             let root = sync.root.as_ref().ok_or(Failure::Transport)?.clone();
                             let stop = Arc::new(AtomicBool::new(false));
                             let worker_stop = stop.clone();
                             sync.job = Some(ApplyJob {
                                 id: sync_id,
                                 stop,
-                                task: tokio::task::spawn_blocking(move || root.apply(&changes, &worker_stop)),
+                                task: tokio::task::spawn_blocking(move || root.apply(&changes, overlay, &worker_stop)),
                                 deadline: Timer::now() + Duration::from_secs(15),
                             });
                         }
@@ -255,7 +262,7 @@ async fn send_result(
     }
     send_text(socket, text).await
 }
-async fn connect(c: &Configuration, offer_sync: bool) -> Result<Socket, Failure> {
+async fn connect(c: &Configuration, offer_sync: bool) -> Result<(Socket, bool), Failure> {
     let mut request = c
         .endpoint
         .as_str()
@@ -268,7 +275,12 @@ async fn connect(c: &Configuration, offer_sync: bool) -> Result<Socket, Failure>
     authorization.set_sensitive(true);
     headers.insert("Authorization", authorization);
     if offer_sync {
-        headers.insert("Sec-WebSocket-Protocol", SUBPROTOCOL.parse().unwrap());
+        headers.insert(
+            "Sec-WebSocket-Protocol",
+            format!("{OVERLAY_SUBPROTOCOL}, {SUBPROTOCOL}")
+                .parse()
+                .unwrap(),
+        );
     }
     for (key, value) in [
         ("Bootleg-Client", "smuggler"),
@@ -292,11 +304,15 @@ async fn connect(c: &Configuration, offer_sync: bool) -> Result<Socket, Failure>
     .await
     {
         Ok(Ok((socket, response))) => {
-            let selected = response.headers().get("Sec-WebSocket-Protocol");
-            if offer_sync && selected.and_then(|v| v.to_str().ok()) != Some(SUBPROTOCOL) {
+            let selected = response
+                .headers()
+                .get("Sec-WebSocket-Protocol")
+                .and_then(|v| v.to_str().ok());
+            let overlay = selected == Some(OVERLAY_SUBPROTOCOL);
+            if offer_sync && !overlay && selected != Some(SUBPROTOCOL) {
                 return Err(Failure::Transport);
             }
-            Ok(socket)
+            Ok((socket, overlay))
         }
         Ok(Err(tungstenite::Error::Protocol(
             tungstenite::error::ProtocolError::SecWebSocketSubProtocolError(
@@ -346,8 +362,12 @@ pub async fn run(c: Configuration, mut shutdown: watch::Receiver<bool>) {
             } => result,
         };
         let outcome = match connection {
-            (Ok(mut socket), root) => {
-                let mut sync = SyncSession { root, job: None };
+            (Ok((mut socket, overlay)), root) => {
+                let mut sync = SyncSession {
+                    root,
+                    overlay,
+                    job: None,
+                };
                 let result = tokio::select! {
                     _ = shutdown.changed() => Err(Failure::Stop),
                     result = session(&mut socket, &c, &mut policy, &mut notices, &mut sync) => result,
